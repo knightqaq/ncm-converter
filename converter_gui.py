@@ -1,35 +1,138 @@
 """
 NCM 转换器 - 图形界面模块
 =========================
-基于 tkinter 构建的简洁 Windows 界面。
+基于 tkinter 构建的简洁 Windows 界面，支持拖拽添加文件。
 """
 
 import os
+import re
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
+from urllib.parse import unquote
 
 from ncm_decrypt import decrypt_ncm
+
+# 尝试导入拖拽支持库
+try:
+    from tkinterdnd2 import TkinterDnD
+    HAS_DND = True
+except ImportError:
+    HAS_DND = False
+
+
+class DropArea(tk.Frame):
+    """可拖拽放置区域，显示提示文字"""
+
+    def __init__(self, master, on_drop, **kw):
+        super().__init__(master, **kw)
+        self.on_drop = on_drop
+        self.configure(bg="#f0f0f0", highlightbackground="#cccccc",
+                       highlightthickness=2, relief="solid")
+
+        self.label = tk.Label(
+            self,
+            text="将 .ncm 文件拖拽到此处",
+            font=("Microsoft YaHei UI", 11),
+            fg="#999999",
+            bg="#f0f0f0",
+        )
+        self.label.pack(expand=True, fill=tk.BOTH, padx=20, pady=20)
+
+        if HAS_DND:
+            self.drop_target_register("*")
+            self.dnd_bind("<<Drop>>", self._on_drop)
+            self.dnd_bind("<<DragEnter>>", self._on_drag_enter)
+            self.dnd_bind("<<DragLeave>>", self._on_drag_leave)
+            self.dnd_bind("<<DragPos>>", self._on_drag_pos)
+
+    def _on_drag_enter(self, event):
+        """拖拽进入时高亮"""
+        self.configure(bg="#e8f4e8", highlightbackground="#4CAF50")
+        self.label.configure(bg="#e8f4e8", fg="#4CAF50",
+                             text="松开鼠标添加文件")
+
+    def _on_drag_leave(self, event):
+        """拖拽离开时恢复"""
+        self.configure(bg="#f0f0f0", highlightbackground="#cccccc")
+        self.label.configure(bg="#f0f0f0", fg="#999999",
+                             text="将 .ncm 文件拖拽到此处")
+
+    def _on_drag_pos(self, event):
+        """拖拽经过时阻止默认行为"""
+        pass
+
+    def _on_drop(self, event):
+        """处理文件拖放"""
+        self.configure(bg="#f0f0f0", highlightbackground="#cccccc")
+        self.label.configure(bg="#f0f0f0", fg="#999999",
+                             text="将 .ncm 文件拖拽到此处")
+
+        # 解析拖拽的文件路径
+        raw_data = event.data
+        files = _parse_drop_data(raw_data)
+        self.on_drop(files)
+
+
+def _parse_drop_data(raw_data):
+    """
+    解析拖拽事件中的数据，提取文件路径列表。
+
+    支持格式：
+      - file:///C:/path/to/file.ncm
+      - {file:///C:/path/to/file.ncm}
+      - C:\\path\\to\\file.ncm
+    """
+    files = []
+    if not raw_data:
+        return files
+
+    # 处理花括号包裹的路径
+    raw_data = raw_data.strip().strip("{}")
+
+    # 分割多个文件（空格分隔或换行分隔）
+    for part in re.split(r'[\s\n]+', raw_data):
+        part = part.strip()
+        if not part:
+            continue
+
+        # 去掉多余的末尾花括号
+        part = part.rstrip("}")
+
+        # 处理 file:/// 协议
+        if part.startswith("file:///"):
+            path = unquote(part[8:])  # 去掉 file:/// 前缀
+            # Windows 路径兼容：/C:/... → C:/...
+            if len(path) >= 2 and path[1] == ":":
+                pass  # 已经是 C:/... 格式
+        else:
+            path = part
+
+        # 规范化路径
+        path = os.path.normpath(path)
+        if os.path.isfile(path) and path.lower().endswith(".ncm"):
+            files.append(path)
+
+    return files
 
 
 class NcmConverterGUI:
     """NCM 文件转换器主界面"""
 
     def __init__(self):
-        self.root = tk.Tk()
+        # 支持拖拽则使用 TkinterDnD，否则使用普通 Tk
+        if HAS_DND:
+            self.root = TkinterDnD.Tk()
+        else:
+            self.root = tk.Tk()
+
         self.root.title("NCM 音乐转换器")
-        self.root.geometry("680x520")
-        self.root.minsize(600, 460)
+        self.root.geometry("680x620")
+        self.root.minsize(600, 540)
         self.root.resizable(True, True)
 
-        # 设置窗口图标（如果有）
-        try:
-            self.root.iconbitmap(default="")
-        except Exception:
-            pass
-
-        self.file_list = []  # 待转换文件列表
-        self.output_dir = ""  # 输出目录
+        self.file_list = []      # 待转换文件列表
+        self.output_dir = ""     # 输出目录
         self.converting = False  # 是否正在转换
 
         self._setup_ui()
@@ -65,9 +168,15 @@ class NcmConverterGUI:
             side=tk.LEFT, padx=5
         )
 
-        # 文件数量标签
         self.count_label = ttk.Label(btn_frame, text="共 0 个文件")
         self.count_label.pack(side=tk.RIGHT, padx=5)
+
+        # ---------- 拖拽放置区 ----------
+        self.drop_area = DropArea(
+            self.root,
+            on_drop=self._on_files_dropped,
+        )
+        self.drop_area.pack(fill=tk.X, padx=10, pady=(5, 0))
 
         # ---------- 文件列表 ----------
         list_frame = ttk.LabelFrame(self.root, text="待转换文件", padding=8)
@@ -81,7 +190,9 @@ class NcmConverterGUI:
         )
         self.listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
-        scrollbar = ttk.Scrollbar(list_frame, orient=tk.VERTICAL, command=self.listbox.yview)
+        scrollbar = ttk.Scrollbar(
+            list_frame, orient=tk.VERTICAL, command=self.listbox.yview
+        )
         scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
         self.listbox.config(yscrollcommand=scrollbar.set)
 
@@ -111,9 +222,9 @@ class NcmConverterGUI:
             dir_frame, text="与源文件相同", foreground="gray"
         )
         self.dir_label.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
-        ttk.Button(dir_frame, text="选择目录", command=self._select_output_dir).pack(
-            side=tk.RIGHT
-        )
+        ttk.Button(
+            dir_frame, text="选择目录", command=self._select_output_dir
+        ).pack(side=tk.RIGHT)
 
         # ---------- 进度条 ----------
         progress_frame = ttk.Frame(self.root)
@@ -133,6 +244,24 @@ class NcmConverterGUI:
             bottom_frame, text="开始转换", command=self._start_convert
         )
         self.convert_btn.pack(side=tk.RIGHT)
+
+    # ---------- 拖拽处理 ----------
+
+    def _on_files_dropped(self, files):
+        """拖拽文件后的回调"""
+        if not files:
+            self._update_status("未检测到 .ncm 文件")
+            return
+
+        added = 0
+        for f in files:
+            if f not in self.file_list:
+                self.file_list.append(f)
+                self.listbox.insert(tk.END, os.path.basename(f))
+                added += 1
+
+        self._update_count()
+        self._update_status(f"拖拽添加了 {added} 个 .ncm 文件")
 
     # ---------- 事件处理 ----------
 
@@ -209,20 +338,22 @@ class NcmConverterGUI:
 
         for i, ncm_path in enumerate(self.file_list):
             file_name = os.path.basename(ncm_path)
-            self._update_status(f"正在转换 [{i+1}/{len(self.file_list)}]: {file_name}")
+            self._update_status(
+                f"正在转换 [{i+1}/{len(self.file_list)}]: {file_name}"
+            )
 
             try:
                 output_path, song_name = decrypt_ncm(ncm_path, out_dir, fmt)
                 success += 1
-                self._log_message(f"✓ {song_name} → {os.path.basename(output_path)}")
+                self._log_message(
+                    f"✓ {song_name} → {os.path.basename(output_path)}"
+                )
             except Exception as e:
                 fail += 1
                 self._log_message(f"✗ {file_name}: {e}")
 
-            # 更新进度条
             self.root.after(0, lambda v=i + 1: self.progress.config(value=v))
 
-        # 完成
         self.root.after(0, self._on_convert_done, success, fail)
 
     def _on_convert_done(self, success, fail):
@@ -242,7 +373,7 @@ class NcmConverterGUI:
         self.root.after(0, lambda: self.status_label.config(text=text))
 
     def _log_message(self, text):
-        """在列表底部追加日志（暂用状态栏轮换显示）"""
+        """在状态栏显示日志消息"""
         self.root.after(0, lambda: self.status_label.config(text=text))
 
     def run(self):
